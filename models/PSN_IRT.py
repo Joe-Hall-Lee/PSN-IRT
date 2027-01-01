@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
+import os
+import random
+import argparse
+import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader, random_split
 from sklearn.metrics import f1_score, accuracy_score, roc_auc_score
-import numpy as np
 from tqdm import tqdm
-import os
-
-# -------------------- Model Definition --------------------
 
 
 class PSN_IRT(nn.Module):
@@ -68,19 +68,15 @@ class PSN_IRT(nn.Module):
         prob = c + (d - c) * torch.sigmoid(exponent)
         return prob
 
-# -------------------- Dataset Class --------------------
-
 
 class IRTDataset(Dataset):
     def __init__(self, df):
         self.num_students = len(df)
         self.num_items = len(df.columns)
-        self.data = []
-        for sid in range(self.num_students):
-            for qid in range(self.num_items):
-                label = df.iloc[sid, qid]
-                if not pd.isnull(label):
-                    self.data.append((sid, qid, int(label)))
+        labels = df.to_numpy(dtype=np.float64)
+        sids, qids = np.where(~np.isnan(labels))
+        self.data = [(int(s), int(q), int(labels[s, q]))
+                     for s, q in zip(sids, qids)]
 
     def __len__(self):
         return len(self.data)
@@ -97,8 +93,6 @@ class IRTDataset(Dataset):
             "label": torch.tensor(label, dtype=torch.float),
         }
 
-# -------------------- Evaluation Function --------------------
-
 
 def evaluate(model, dataloader, device):
     model.eval()
@@ -107,21 +101,15 @@ def evaluate(model, dataloader, device):
         for batch in dataloader:
             student = batch["student"].to(device)
             item = batch["item"].to(device)
-            y_true = batch["label"]  # Keep labels on CPU for easy appending
+            y_true = batch["label"]
 
             y_pred_probs = model(student, item)
-
-            # Handle different output shapes
-            if y_pred_probs.dim() > 1:
-                y_pred_probs = y_pred_probs.squeeze()
-            if y_pred_probs.dim() == 0:
-                y_pred_probs = y_pred_probs.unsqueeze(0)
-
+            y_pred_probs = y_pred_probs.view(-1)
             y_pred_binary = (y_pred_probs > 0.5).float()
 
-            all_probs.extend(y_pred_probs.cpu().numpy())
-            all_preds.extend(y_pred_binary.cpu().numpy())
-            all_labels.extend(y_true.numpy())
+            all_probs.extend(y_pred_probs.cpu().numpy().tolist())
+            all_preds.extend(y_pred_binary.cpu().numpy().tolist())
+            all_labels.extend(y_true.numpy().tolist())
 
     try:
         auc_score = roc_auc_score(all_labels, all_probs)
@@ -131,50 +119,108 @@ def evaluate(model, dataloader, device):
     metrics = {
         'acc': accuracy_score(all_labels, all_preds),
         'auc': auc_score,
-        'f1': f1_score(all_labels, all_preds, average='binary', zero_division=0)
+        'f1': f1_score(all_labels, all_preds, average='binary', zero_division=0),
     }
-
-    # Return raw results for statistical testing
     return metrics, all_labels, all_preds, all_probs
 
 
-# -------------------- Main Program --------------------
+def report_metrics_from_predictions(prediction_path):
+    predictions_df = pd.read_csv(prediction_path)
+    test_labels = predictions_df['ground_truth']
+    test_preds = predictions_df['prediction']
+    test_probs = predictions_df['probability']
+    try:
+        auc = roc_auc_score(test_labels, test_probs)
+    except ValueError:
+        auc = 0.5
+    acc = accuracy_score(test_labels, test_preds)
+    f1 = f1_score(test_labels, test_preds, average='binary', zero_division=0)
+    print("\nFinal Test Performance (from saved predictions):")
+    print(f"ACC: {acc:.4f}, F1: {f1:.4f}, AUC: {auc:.4f}")
+
+
+def save_parameters(model, train_df, device, ability_output, item_output):
+    num_students, num_items = len(train_df), len(train_df.columns)
+    model.eval()
+    with torch.no_grad():
+        student_eye = torch.eye(num_students, device=device)
+        abilities = model.student_net(student_eye).cpu().view(-1).numpy()
+
+    os.makedirs(os.path.dirname(os.path.abspath(ability_output)), exist_ok=True)
+    pd.DataFrame({"student_id": range(num_students),
+                  "ability": abilities}).to_csv(ability_output, index=False)
+
+    records = []
+    with torch.no_grad():
+        batch_size = 2048
+        for start in range(0, num_items, batch_size):
+            end = min(start + batch_size, num_items)
+            item_batch = torch.zeros((end - start, num_items), device=device)
+            item_batch[range(end - start), range(start, end)] = 1.0
+            raw = model.item_net(item_batch).cpu().numpy()
+            for row in raw:
+                rec = {}
+                if model.model_type in ('1PL', '2PL', '3PL', '4PL'):
+                    rec['difficulty'] = float(row[0])
+                if model.model_type in ('2PL', '3PL', '4PL'):
+                    rec['discrimination'] = float(row[1])
+                if model.model_type in ('3PL', '4PL'):
+                    rec['guessing'] = float(1 / (1 + np.exp(-row[2])))
+                if model.model_type == '4PL':
+                    rec['feasibility'] = float(1 / (1 + np.exp(-row[3])))
+                records.append(rec)
+
+    df = pd.DataFrame(records)
+    cols = ['difficulty', 'discrimination', 'guessing', 'feasibility']
+    for col in cols:
+        if col not in df.columns:
+            df[col] = np.nan
+    os.makedirs(os.path.dirname(os.path.abspath(item_output)), exist_ok=True)
+    df[cols].to_csv(item_output, index=False)
+    print(f"Estimated parameters saved to {ability_output} and {item_output}")
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--model_type', type=str, default='4PL',
+                        choices=['1PL', '2PL', '3PL', '4PL'])
+    parser.add_argument('--train_csv', type=str, default='./data/train.csv')
+    parser.add_argument('--test_csv', type=str, default='./data/test.csv')
+    parser.add_argument('--batch_size', type=int, default=512)
+    parser.add_argument('--learning_rate', type=float, default=0.003)
+    parser.add_argument('--weight_decay', type=float, default=0.0001)
+    parser.add_argument('--max_epochs', type=int, default=50)
+    parser.add_argument('--patience', type=int, default=4)
+    parser.add_argument('--hidden_dim', type=int, default=64)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--checkpoint_path', type=str,
+                        default='./models/best_model_psn_irt.pth')
+    parser.add_argument('--prediction_output', type=str,
+                        default='./results/test_predictions_psn_irt.csv')
+    parser.add_argument('--ability_output', type=str,
+                        default='./results/student_abilities_psn_irt.csv')
+    parser.add_argument('--item_param_output', type=str,
+                        default='./results/item_parameters_psn_irt.csv')
+    parser.add_argument('--eval_only', action='store_true',
+                        help='Skip training and evaluate a saved checkpoint')
+    parser.add_argument('--from_predictions', action='store_true',
+                        help='Only compute metrics from an existing prediction CSV')
+    args = parser.parse_args()
+
+    if args.from_predictions:
+        report_metrics_from_predictions(args.prediction_output)
+        return
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
-    prediction_file_path = "results/test_predictions_psn_irt.csv"
-    if os.path.exists(prediction_file_path):
-        print(
-            f"\nFound existing prediction file at '{prediction_file_path}'. Skipping training.")
-        print("Calculating metrics from existing file...")
 
-        # Load the predictions and calculate metrics
-        predictions_df = pd.read_csv(prediction_file_path)
-        test_labels = predictions_df['ground_truth']
-        test_preds = predictions_df['prediction']
-        test_probs = predictions_df['probability']
-
-        try:
-            auc = roc_auc_score(test_labels, test_probs)
-        except ValueError:
-            auc = 0.5
-
-        acc = accuracy_score(test_labels, test_preds)
-        f1 = f1_score(test_labels, test_preds,
-                      average='binary', zero_division=0)
-
-        print("\nFinal Test Performance (from pre-existing file):")
-        print(f"ACC: {acc:.4f}, F1: {f1:.4f}, AUC: {auc:.4f}")
-
-        # Exit the function early
-        return
-    try:
-        train_df = pd.read_csv("./data/train.csv", header=None)
-        test_df = pd.read_csv("./data/test.csv", header=None)
-    except FileNotFoundError as e:
-        print(
-            f"Error: Data file not found {e.filename}. Make sure train.csv and test.csv are in the data/ directory.")
-        return
+    train_df = pd.read_csv(args.train_csv, header=None)
+    test_df = pd.read_csv(args.test_csv, header=None)
 
     full_train_dataset = IRTDataset(train_df)
     train_size = int(0.8 * len(full_train_dataset))
@@ -183,134 +229,80 @@ def main():
         full_train_dataset, [train_size, val_size])
     test_dataset = IRTDataset(test_df)
 
-    train_loader = DataLoader(train_dataset, batch_size=512, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=512, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=512, shuffle=False)
-
-    MODEL_TYPE_TO_TRAIN = '4PL'
-    print(f"Training a {MODEL_TYPE_TO_TRAIN} model...")
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
 
     model = PSN_IRT(
         num_students=len(train_df),
         num_items=len(train_df.columns),
-        hidden_dim=64,
-        model_type=MODEL_TYPE_TO_TRAIN
+        hidden_dim=args.hidden_dim,
+        model_type=args.model_type,
     ).to(device)
 
-    optimizer = optim.Adam(model.parameters(), lr=0.003, weight_decay=0.0001)
-    criterion = nn.BCELoss()
+    ckpt_dir = os.path.dirname(os.path.abspath(args.checkpoint_path))
+    os.makedirs(ckpt_dir, exist_ok=True)
 
-    best_f1 = 0.0
-    patience = 4
-    epochs_no_improve = 0
+    if args.eval_only:
+        model.load_state_dict(torch.load(
+            args.checkpoint_path, map_location=device, weights_only=True))
+        print(f"Loaded checkpoint from '{args.checkpoint_path}'.")
+    else:
+        optimizer = optim.Adam(model.parameters(), lr=args.learning_rate,
+                               weight_decay=args.weight_decay)
+        criterion = nn.BCELoss()
+        best_f1 = 0.0
+        epochs_no_improve = 0
 
-    # Simplified training loop for clarity
-    for epoch in range(50):  # Assuming a max of 50 epochs
-        model.train()
-        total_loss = 0.0
-        for batch in tqdm(train_loader, desc=f"Epoch {epoch+1}", unit="batch", leave=False):
-            optimizer.zero_grad()
-            student = batch["student"].to(device)
-            item = batch["item"].to(device)
-            labels = batch["label"].to(device)
-            probs = model(student, item)
-            loss = criterion(probs.squeeze(), labels)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
+        for epoch in range(args.max_epochs):
+            model.train()
+            total_loss = 0.0
+            for batch in tqdm(train_loader, desc=f"Epoch {epoch+1}", unit="batch", leave=False):
+                optimizer.zero_grad()
+                student = batch["student"].to(device)
+                item = batch["item"].to(device)
+                labels = batch["label"].to(device)
+                probs = model(student, item)
+                loss = criterion(probs.view(-1), labels)
+                loss.backward()
+                optimizer.step()
+                total_loss += loss.item()
 
-        avg_loss = total_loss / len(train_loader)
-        val_metrics, _, _, _ = evaluate(model, val_loader, device)
-        print(
-            f"\nEpoch {epoch+1} | Train Loss: {avg_loss:.4f} | Val ACC: {val_metrics['acc']:.4f} | Val F1: {val_metrics['f1']:.4f} | Val AUC: {val_metrics['auc']:.4f}")
+            avg_loss = total_loss / max(len(train_loader), 1)
+            val_metrics, _, _, _ = evaluate(model, val_loader, device)
+            print(f"\nEpoch {epoch+1} | Train Loss: {avg_loss:.4f} | "
+                  f"Val ACC: {val_metrics['acc']:.4f} | Val F1: {val_metrics['f1']:.4f} | "
+                  f"Val AUC: {val_metrics['auc']:.4f}")
 
-        if val_metrics['f1'] > best_f1:
-            best_f1 = val_metrics['f1']
-            epochs_no_improve = 0
-            torch.save(model.state_dict(), "best_model_psn_irt.pth")
-            print(f"New best model saved with Val F1: {best_f1:.4f}")
-        else:
-            epochs_no_improve += 1
-            if epochs_no_improve >= patience:
-                print(f"\nEarly stopping triggered after {epoch+1} epochs.")
-                break
+            if val_metrics['f1'] > best_f1:
+                best_f1 = val_metrics['f1']
+                epochs_no_improve = 0
+                torch.save(model.state_dict(), args.checkpoint_path)
+                print(f"New best model saved with Val F1: {best_f1:.4f}")
+            else:
+                epochs_no_improve += 1
+                if epochs_no_improve >= args.patience:
+                    print(f"\nEarly stopping triggered after {epoch+1} epochs.")
+                    break
 
-    model.load_state_dict(torch.load("best_model.pth"))
-    print("\nLoaded best model for final evaluation.")
+        model.load_state_dict(torch.load(
+            args.checkpoint_path, map_location=device, weights_only=True))
+        print("\nLoaded best model for final evaluation.")
 
-    # --- Save predictions for statistical test ---
     test_metrics, test_labels, test_preds, test_probs = evaluate(
         model, test_loader, device)
-
     print("\nFinal Test Performance:")
-    print(
-        f"ACC: {test_metrics['acc']:.4f}, F1: {test_metrics['f1']:.4f}, AUC: {test_metrics['auc']:.4f}")
+    print(f"ACC: {test_metrics['acc']:.4f}, F1: {test_metrics['f1']:.4f}, AUC: {test_metrics['auc']:.4f}")
 
-    # Save results to a file
-    predictions_df = pd.DataFrame({
+    os.makedirs(os.path.dirname(os.path.abspath(args.prediction_output)), exist_ok=True)
+    pd.DataFrame({
         'ground_truth': test_labels,
         'prediction': test_preds,
-        'probability': test_probs
-    })
-    predictions_df.to_csv("results/test_predictions_psn_irt.csv", index=False)
-    print("Test predictions saved to test_predictions_psn_irt.csv")
-    # --- Parameter saving ---
-    print("\nSaving estimated parameters...")
-    model.eval()  # Ensure model is in evaluation mode
-    student_ability_list = []
-    with torch.no_grad():
-        for sid in range(len(train_df)):
-            student_vec = torch.zeros(len(train_df)).float()
-            student_vec[sid] = 1.0
-            # Ensure the input tensor is on the correct device
-            ability = model.student_net(student_vec.to(device)).cpu().item()
-            student_ability_list.append(ability)
-    pd.DataFrame(
-        {"student_id": range(len(train_df)), "ability": student_ability_list}
-    ).to_csv("student_abilities.csv", index=False)
+        'probability': test_probs,
+    }).to_csv(args.prediction_output, index=False)
+    print(f"Test predictions saved to {args.prediction_output}")
 
-    item_params_list = []
-    with torch.no_grad():
-        for qid in range(len(train_df.columns)):
-            item_vec = torch.zeros(len(train_df.columns)).float()
-            item_vec[qid] = 1.0
-
-            params_raw = model.item_net(item_vec.unsqueeze(0).to(device))
-
-            item_data = {"item_id": qid}
-            model_type = model.model_type
-
-            if model_type == '1PL':
-                item_data['difficulty'] = params_raw[0, 0].item()
-            elif model_type == '2PL':
-                item_data['difficulty'] = params_raw[0, 0].item()
-                item_data['discriminability'] = params_raw[0, 1].item()
-            elif model_type == '3PL':
-                item_data['difficulty'] = params_raw[0, 0].item()
-                item_data['discriminability'] = params_raw[0, 1].item()
-                item_data['guessing'] = torch.sigmoid(params_raw[0, 2]).item()
-            elif model_type == '4PL':
-                item_data['difficulty'] = params_raw[0, 0].item()
-                item_data['discriminability'] = params_raw[0, 1].item()
-                c = torch.sigmoid(params_raw[0, 2]).item()
-                d_raw = torch.sigmoid(params_raw[0, 3]).item()
-                d = c + (1 - c) * d_raw
-                item_data['guessing'] = c
-                item_data['feasibility'] = d
-
-            item_params_list.append(item_data)
-
-    item_params_df = pd.DataFrame(item_params_list)
-
-    all_param_cols = ['item_id', 'difficulty',
-                      'discriminability', 'guessing', 'feasibility']
-    for col in all_param_cols:
-        if col not in item_params_df.columns:
-            item_params_df[col] = np.nan
-    item_params_df = item_params_df[all_param_cols]
-    item_params_df.to_csv("item_parameters.csv", index=False)
-
-    print("Results saved to student_abilities.csv and item_parameters.csv.")
+    save_parameters(model, train_df, device, args.ability_output, args.item_param_output)
 
 
 if __name__ == "__main__":

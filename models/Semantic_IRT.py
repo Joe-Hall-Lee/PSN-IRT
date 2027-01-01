@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import os
 import pandas as pd
 import torch
 import torch.nn as nn
@@ -129,8 +130,9 @@ def save_params(model, train_df, item_embeddings, model_type):
                 sid), len(train_df)).float().to(device)
             abilities.append(model.student_net(student_id).item())
 
+    os.makedirs("results", exist_ok=True)
     pd.DataFrame({"student_id": range(len(train_df)), "ability": abilities}).to_csv(
-        f"results/student_abilities_semantic_{model_type}_part2.csv", index=False)
+        f"results/student_abilities_semantic_{model_type}.csv", index=False)
 
     param_cols = ['item_id', 'difficulty',
                   'discriminability', 'guessing', 'feasibility']
@@ -138,7 +140,7 @@ def save_params(model, train_df, item_embeddings, model_type):
 
     with torch.no_grad():
         for qid in range(len(train_df.columns)):
-            item_embed = torch.tensor(
+            item_embed = torch.as_tensor(
                 item_embeddings[qid], dtype=torch.float32).unsqueeze(0).to(device)
             params = model.item_param_head(model.item_embed_proj(item_embed))
 
@@ -161,7 +163,7 @@ def save_params(model, train_df, item_embeddings, model_type):
         if col not in df.columns:
             df[col] = np.nan
     df[param_cols].to_csv(
-        f"results/item_parameters_semantic_{model_type}_part2.csv", index=False)
+        f"results/item_parameters_semantic_{model_type}.csv", index=False)
 
 # -------------------- 主程序 --------------------
 
@@ -172,9 +174,13 @@ def main():
                         choices=['1pl', '2pl', '3pl', '4pl'])
     parser.add_argument("--item_emb", type=str,
                         default='models/embeddings.csv')
-    parser.add_argument("--train_csv", type=str, default="./data/part2.csv")
+    parser.add_argument("--train_csv", type=str, default="./data/train.csv")
     parser.add_argument("--test_csv", type=str, default="./data/test.csv")
+    parser.add_argument("--max_epochs", type=int, default=100)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--checkpoint_path", type=str, default="./models/best_model_semantic.pth")
     args = parser.parse_args()
+    os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint_path)), exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"使用设备: {device} | 模型类型: {args.model_type.upper()}")
@@ -212,10 +218,10 @@ def main():
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, 'max', patience=3, factor=0.5)
     criterion = nn.BCELoss()
-    best_f1 = 0
+    best_f1 = -1.0
     early_stop = 0
 
-    for epoch in range(100):
+    for epoch in range(args.max_epochs):
         model.train()
         train_loss = 0
 
@@ -225,7 +231,7 @@ def main():
                 batch["student_id"].to(device),
                 batch["item_embed"].to(device)
             )
-            loss = criterion(outputs.squeeze(), batch["label"].to(device))
+            loss = criterion(outputs.view(-1), batch["label"].to(device))
 
             loss.backward()
             optimizer.step()
@@ -239,21 +245,21 @@ def main():
         if val_metrics['f1'] > best_f1 + 1e-4:
             best_f1 = val_metrics['f1']
             early_stop = 0
-            torch.save(model.state_dict(), "best_model.pt")
+            torch.save(model.state_dict(), args.checkpoint_path)
         else:
             early_stop += 1
-            if early_stop >= 5:
+            if early_stop >= args.patience:
                 print(f"早停触发于第 {epoch+1} 轮")
                 break
 
-    model.load_state_dict(torch.load("best_model.pt", weights_only=False))
+    model.load_state_dict(torch.load(args.checkpoint_path, weights_only=False, map_location=device))
     test_metrics = evaluate(model, test_loader, device)
     print(f"\n测试集结果:")
     print(
         f"ACC: {test_metrics['acc']:.4f} | F1: {test_metrics['f1']:.4f} | AUC: {test_metrics['auc']:.4f}")
 
     save_params(model, train_df, item_emb, args.model_type)
-    print("参数已保存至 student_abilities.csv 和 item_parameters.csv")
+    print(f"参数已保存至 results/student_abilities_semantic_{args.model_type}.csv 和 results/item_parameters_semantic_{args.model_type}.csv")
 
 
 if __name__ == "__main__":
